@@ -148,12 +148,18 @@ restore_databases() {
             }
         }'
 
-        # Restore SQL file (print only errors)
-        mysql "$DB_NAME" < "$TEMP_SQL_FILE" 2>/tmp/mysql_error.log
-        if [[ -s /tmp/mysql_error.log ]]; then
-            echo -e "\033[31mSQL Restore Error: $(cat /tmp/mysql_error.log)\033[0m"
+        # Restore SQL file. Prefer mariadb client; fall back to mysql.
+        if command -v mariadb >/dev/null 2>&1; then
+            mariadb "$DB_NAME" < "$TEMP_SQL_FILE" 2>/tmp/mysql_error.log
+        else
+            mysql "$DB_NAME" < "$TEMP_SQL_FILE" 2>/tmp/mysql_error.log
         fi
-        rm -f /tmp/mysql_error.log
+        # Drop harmless warnings (deprecation notice, password-on-cli notice) before judging errors.
+        grep -viE 'Deprecated program name|Using a password on the command line' /tmp/mysql_error.log > /tmp/mysql_error_filtered.log
+        if [[ -s /tmp/mysql_error_filtered.log ]]; then
+            echo -e "\033[31mSQL Restore Error: $(cat /tmp/mysql_error_filtered.log)\033[0m"
+        fi
+        rm -f /tmp/mysql_error.log /tmp/mysql_error_filtered.log
 
         # Clean up temporary SQL file
         rm -f "$TEMP_SQL_FILE"
@@ -174,43 +180,44 @@ create_emails() {
         return
     fi
 
+    echo -e "${GREEN}Scanning ${IMAP_BASE} for mailboxes...${CLEAR}"
     echo -e "${GREEN}Generated email passwords (save these):${CLEAR}"
 
-    # Each subdirectory of imap/ is a mail domain; each subdir of that is a mailbox.
-    for DOMAIN_DIR in "$IMAP_BASE"/*; do
-        [[ -d "$DOMAIN_DIR" ]] || continue
-        local MAIL_DOMAIN
-        MAIL_DOMAIN=$(basename "$DOMAIN_DIR")
+    local FOUND=0
 
-        for MAILBOX_DIR in "$DOMAIN_DIR"/*; do
-            [[ -d "$MAILBOX_DIR" ]] || continue
-            local EMAIL_NAME
-            EMAIL_NAME=$(basename "$MAILBOX_DIR")
+    # A "mailbox" is any directory that contains a Maildir/ subfolder, found
+    # anywhere under imap/. The directory above the mailbox is the mail domain.
+    # This is robust to the various DA layouts (imap/domain/account/Maildir, etc.).
+    while IFS= read -r MAILDIR; do
+        [[ -z "$MAILDIR" ]] && continue
+        local MAILBOX_DIR MAIL_DOMAIN EMAIL_NAME
+        MAILBOX_DIR=$(dirname "$MAILDIR")               # .../domain/account
+        EMAIL_NAME=$(basename "$MAILBOX_DIR")            # account
+        MAIL_DOMAIN=$(basename "$(dirname "$MAILBOX_DIR")")  # domain
 
-            # Skip non-mailbox helper folders if present
-            case "$EMAIL_NAME" in
-                Maildir|tmp|new|cur) continue ;;
-            esac
+        local PASSWORD RESULT
+        PASSWORD=$(openssl rand -base64 12)
 
-            local PASSWORD
-            PASSWORD=$(openssl rand -base64 12)
+        # Create the email account via cPanel UAPI (quota=0 => unlimited).
+        RESULT=$(uapi --user="$USERNAME" Email add_pop \
+            email="$EMAIL_NAME" \
+            domain="$MAIL_DOMAIN" \
+            password="$PASSWORD" \
+            quota=0 2>&1)
 
-            # Create the email account via cPanel UAPI (quota=0 => unlimited).
-            local RESULT
-            RESULT=$(uapi --user="$USERNAME" Email add_pop \
-                email="$EMAIL_NAME" \
-                domain="$MAIL_DOMAIN" \
-                password="$PASSWORD" \
-                quota=0 2>&1)
+        FOUND=$((FOUND + 1))
+        if grep -q "errors: ~" <<< "$RESULT" || ! grep -q "errors:" <<< "$RESULT"; then
+            echo -e "  ${CYAN}${EMAIL_NAME}@${MAIL_DOMAIN}${CLEAR}  ->  ${PASSWORD}"
+        else
+            echo -e "  ${RED}Failed: ${EMAIL_NAME}@${MAIL_DOMAIN}${CLEAR}"
+            echo -e "  ${RED}$(grep -A1 'errors:' <<< "$RESULT" | tail -n1 | sed 's/^[[:space:]]*//')${CLEAR}"
+        fi
+    done < <(find "$IMAP_BASE" -mindepth 2 -type d -name "Maildir")
 
-            if grep -q "errors: ~" <<< "$RESULT" || ! grep -q "errors:" <<< "$RESULT"; then
-                echo -e "  ${CYAN}${EMAIL_NAME}@${MAIL_DOMAIN}${CLEAR}  ->  ${PASSWORD}"
-            else
-                echo -e "  ${RED}Failed: ${EMAIL_NAME}@${MAIL_DOMAIN}${CLEAR}"
-                echo -e "  ${RED}$(grep -A1 'errors:' <<< "$RESULT" | tail -n1 | sed 's/^[[:space:]]*//')${CLEAR}"
-            fi
-        done
-    done
+    if [[ "$FOUND" -eq 0 ]]; then
+        echo -e "${RED}No mailboxes found. Directory layout under ${IMAP_BASE}:${CLEAR}"
+        find "$IMAP_BASE" -maxdepth 3 | head -n 40
+    fi
 }
 
 # Function to restore emails
